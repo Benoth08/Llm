@@ -1,0 +1,419 @@
+"""
+vlm_ocr_zeroshot.py - Lecture d'identifiants sur images par VLM, sans entrainement (zero-shot).
+
+--donnees pointe sur un seul dossier d'images. Chaque modele lit toutes les images telles quelles,
+puis les metriques sont calculees et comparees entre modeles.
+
+La verite terrain est lue dans le nom de fichier avec l'expression reguliere REGEX_ID (ou
+--regex-id). Si elle trouve plusieurs identifiants dans le nom, l'image en attend plusieurs.
+Sur l'image, un meme identifiant ecrit deux fois ne compte qu'une fois.
+
+Metriques, calculees sur l'identifiant entier :
+  taux_reussite  part des images dont l'ensemble des identifiants lus est exactement
+                 l'ensemble attendu
+  vp, fp, fn     identifiants lus corrects, lus en trop (ou faux), attendus non retrouves
+  precision      vp / (vp + fp)
+  rappel         vp / (vp + fn)
+  f1             moyenne harmonique de la precision et du rappel
+  cer            taux d'erreur par caractere : chaque identifiant attendu est compare a
+                 l'identifiant lu le plus proche (distance de Levenshtein)
+  temps_median_s temps d'inference median par image
+
+Installation :
+  pip install "transformers>=5" torch torchvision pillow huggingface_hub
+
+Exemples :
+  python vlm_ocr_zeroshot.py --donnees D:/images --verifier
+  python vlm_ocr_zeroshot.py --donnees D:/images --device cuda
+  python vlm_ocr_zeroshot.py --donnees D:/images --modeles qwen3.5-2b,smolvlm-500m --device cpu --limite 50
+"""
+
+import argparse
+import csv
+import gc
+import random
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import torch
+from PIL import Image
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+# =============================================================================
+# Parametres a adapter
+# =============================================================================
+
+# Expression reguliere appliquee au nom de fichier sans extension. S'il y a un groupe
+# capturant, c'est lui qui donne l'identifiant, sinon c'est toute la correspondance.
+# Chaque correspondance trouvee donne un identifiant attendu.
+#   r"([^_]+)$"   dernier bloc apres le dernier "_"   lot3_brame_123456  -> 123456
+#   r"^([^_]+)"   premier bloc avant le premier "_"   123456_lot3        -> 123456
+#   r"ID-(\w+)"   ce qui suit "ID-"                   img_ID-AB12_v2     -> AB12_v2
+#   r"\d{6}"      tous les nombres de 6 chiffres      123456_654321      -> 123456, 654321
+REGEX_ID = r"([^_]+)$"
+
+# Caracteres retires des deux cotes avant comparaison : "AB-12 34" et "AB1234" sont egaux.
+# La casse est aussi ignoree.
+CARACTERES_IGNORES = " -_./"
+
+# Format attendu d'un identifiant (optionnel). S'il est renseigne, par exemple r"\d{6}",
+# seules les sequences de la reponse qui respectent ce format sont gardees. None = generique.
+FORMAT_ID = None
+
+# Indication ajoutee au prompt systeme des modeles generalistes (optionnel), par exemple :
+# "The codes are 6-digit numbers written with a marker or spray paint on steel slabs."
+CONTEXTE = ""
+
+EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+TAILLE_MAX = 1280           # plus grand cote de l'image envoyee au modele, en pixels
+MAX_NOUVEAUX_TOKENS = 64    # longueur maximale de la reponse
+
+PROMPT_SYSTEME = (
+    "You are a high-precision OCR engine. Your only task is to read identification codes "
+    "(serial numbers, IDs, batch numbers, part numbers) on images of any kind: printed labels, "
+    "handwriting, marker or spray paint on industrial parts, stamped or engraved marks, screens.\n"
+    "Rules:\n"
+    "1. Transcribe each code exactly as written, character by character, keeping letters and digits.\n"
+    "2. When a character is hard to read, choose the reading that best matches its visible shape. "
+    "Never invent characters that are not visible and never complete a partial code.\n"
+    "3. Codes can be rotated, vertical, upside down, skewed, smudged, partly covered or overwritten: "
+    "read them anyway.\n"
+    "4. If the same code appears several times on the image, write it only once.\n"
+    "5. If several different codes appear, write each one on its own line.\n"
+    "6. Ignore everything that is not a code: ordinary words, logos, units of measure, arrows.\n"
+    "7. Do not add any explanation, label, punctuation, quotes or formatting.\n"
+    "8. If no code is readable, answer exactly: NONE"
+)
+PROMPT_UTILISATEUR = "Read the identification code(s) on this image. One code per line, nothing else."
+
+# Modeles disponibles. "dossier" est le chemin local des poids : s'il n'existe pas, le modele
+# est telecharge depuis "repo" (Hugging Face) dans ce dossier, puis charge depuis le disque.
+# Pour un poste sans acces internet, copier le dossier telecharge ailleurs a cet emplacement.
+# Les modeles OCR specialises (GLM-OCR, PaddleOCR-VL) ne fonctionnent qu'avec leur prompt fixe :
+# ils ne recoivent ni le prompt systeme ni CONTEXTE.
+MODELES = {
+    "qwen3.5-4b": {
+        "repo": "Qwen/Qwen3.5-4B",
+        "dossier": "modeles/Qwen3.5-4B",
+        "prompt": PROMPT_UTILISATEUR,
+        "systeme": True,
+        "options_template": {"enable_thinking": False},
+    },
+    "qwen3.5-2b": {
+        "repo": "Qwen/Qwen3.5-2B",
+        "dossier": "modeles/Qwen3.5-2B",
+        "prompt": PROMPT_UTILISATEUR,
+        "systeme": True,
+        "options_template": {"enable_thinking": False},
+    },
+    "qwen3-vl-4b": {
+        "repo": "Qwen/Qwen3-VL-4B-Instruct",
+        "dossier": "modeles/Qwen3-VL-4B-Instruct",
+        "prompt": PROMPT_UTILISATEUR,
+        "systeme": True,
+    },
+    "glm-ocr": {
+        "repo": "zai-org/GLM-OCR",
+        "dossier": "modeles/GLM-OCR",
+        "prompt": "Text Recognition:",
+        "systeme": False,
+    },
+    "paddleocr-vl": {
+        "repo": "PaddlePaddle/PaddleOCR-VL-1.6",
+        "dossier": "modeles/PaddleOCR-VL-1.6",
+        "prompt": "OCR:",
+        "systeme": False,
+    },
+    "smolvlm2-2.2b": {
+        "repo": "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+        "dossier": "modeles/SmolVLM2-2.2B-Instruct",
+        "prompt": PROMPT_UTILISATEUR,
+        "systeme": True,
+    },
+    "smolvlm-500m": {
+        "repo": "HuggingFaceTB/SmolVLM-500M-Instruct",
+        "dossier": "modeles/SmolVLM-500M-Instruct",
+        "prompt": PROMPT_UTILISATEUR,
+        "systeme": True,
+    },
+}
+MODELES_DEFAUT = "qwen3.5-4b,glm-ocr,paddleocr-vl,smolvlm2-2.2b"
+
+
+
+# =============================================================================
+# Donnees et verite terrain
+# =============================================================================
+
+def normaliser(code):
+    """Met un code sous une forme comparable : majuscules, sans les caracteres ignores."""
+    return "".join(c for c in code.upper() if c not in CARACTERES_IGNORES)
+
+
+def extraire_ids(nom, motif):
+    """Extrait du nom de fichier la liste des identifiants attendus, sans doublon."""
+    ids = []
+    for m in motif.finditer(nom):
+        code = normaliser(m.group(1) if m.groups() else m.group(0))
+        if code and code not in ids:
+            ids.append(code)
+    return ids
+
+
+def lister_images(dossier, motif):
+    """Retourne la liste (chemin, identifiants attendus) des images d'un dossier."""
+    if not dossier.is_dir():
+        sys.exit(f"Dossier introuvable : {dossier}")
+    exemples, rejets = [], []
+    for chemin in sorted(dossier.iterdir()):
+        if chemin.suffix.lower() not in EXTENSIONS:
+            continue
+        ids = extraire_ids(chemin.stem, motif)
+        if ids:
+            exemples.append((chemin, ids))
+        else:
+            rejets.append(chemin.name)
+    print(f"{dossier} : {len(exemples)} image(s)")
+    if rejets:
+        print(f"  {len(rejets)} fichier(s) sans identifiant reconnu par la regex, ignores (ex. {rejets[0]})")
+    return exemples
+
+
+def preparer_image(chemin):
+    """Charge l'image en RVB et la reduit si son plus grand cote depasse TAILLE_MAX."""
+    image = Image.open(chemin).convert("RGB")
+    image.thumbnail((TAILLE_MAX, TAILLE_MAX))
+    return image
+
+
+def lire_reponse(texte):
+    """Transforme la reponse brute du modele en liste d'identifiants normalises, sans doublon."""
+    texte = re.sub(r"<think>.*?</think>", "", texte, flags=re.S)
+    codes = []
+    for morceau in re.split(r"[\n;,|]+", texte):
+        # Une ligne du type "ID: 123456" ne garde que ce qui suit les deux-points.
+        if ":" in morceau:
+            morceau = morceau.rsplit(":", 1)[1]
+        code = normaliser(morceau.strip().strip("`'\"*"))
+        if not code or code == "NONE":
+            continue
+        if FORMAT_ID:
+            codes += [m.group(0) for m in re.finditer(FORMAT_ID, code)]
+        else:
+            codes.append(code)
+    return list(dict.fromkeys(codes))
+
+
+# =============================================================================
+# Metriques
+# =============================================================================
+
+def levenshtein(a, b):
+    """Distance d'edition entre deux chaines (insertions, suppressions, substitutions)."""
+    precedente = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        courante = [i]
+        for j, cb in enumerate(b, 1):
+            courante.append(min(precedente[j] + 1, courante[j - 1] + 1, precedente[j - 1] + (ca != cb)))
+        precedente = courante
+    return precedente[-1]
+
+
+def calculer_metriques(lignes):
+    """Calcule les metriques au niveau de l'identifiant entier a partir des lectures."""
+    exact = vp = fp = fn = erreurs = caracteres = 0
+    for ligne in lignes:
+        attendus, lus = set(ligne["attendus"]), set(ligne["lus"])
+        exact += attendus == lus
+        vp += len(attendus & lus)
+        fp += len(lus - attendus)
+        fn += len(attendus - lus)
+        for code in attendus:
+            # Ne rien lire coute len(code) erreurs : une lecture plus mauvaise que rien est plafonnee.
+            erreurs += min([len(code)] + [levenshtein(code, lu) for lu in lus])
+            caracteres += len(code)
+    n = len(lignes)
+    precision = vp / (vp + fp) if vp + fp else 0.0
+    rappel = vp / (vp + fn) if vp + fn else 0.0
+    return {
+        "n_images": n,
+        "taux_reussite": exact / n if n else 0.0,
+        "vp": vp,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision,
+        "rappel": rappel,
+        "f1": 2 * precision * rappel / (precision + rappel) if precision + rappel else 0.0,
+        "cer": erreurs / caracteres if caracteres else 0.0,
+        "temps_median_s": statistics.median(ligne["temps"] for ligne in lignes) if n else 0.0,
+    }
+
+
+# =============================================================================
+# Modeles
+# =============================================================================
+
+def choisir_device(demande):
+    """Traduit --device (auto, cpu, cuda, cuda:N) en torch.device."""
+    if demande == "auto":
+        demande = "cuda" if torch.cuda.is_available() else "cpu"
+    if demande.startswith("cuda") and not torch.cuda.is_available():
+        sys.exit("GPU demande mais CUDA n'est pas disponible : verifier que torch est installe avec CUDA.")
+    return torch.device(demande)
+
+
+def charger_modele(nom, device):
+    """Charge le processeur et le modele depuis leur dossier local, apres telechargement si besoin."""
+    cfg = MODELES[nom]
+    dossier = Path(cfg["dossier"])
+    if not dossier.is_dir():
+        print(f"{dossier} absent : telechargement de {cfg['repo']}")
+        from huggingface_hub import snapshot_download
+        snapshot_download(cfg["repo"], local_dir=dossier)
+    if device.type == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
+    processeur = AutoProcessor.from_pretrained(dossier)
+    modele = AutoModelForImageTextToText.from_pretrained(dossier, dtype=dtype).to(device)
+    modele.eval()
+    return modele, processeur
+
+
+def preparer_entrees(processeur, cfg, image, device, dtype):
+    """Construit les entrees du modele : prompt systeme eventuel, image, puis consigne."""
+    messages = []
+    if cfg["systeme"]:
+        systeme = PROMPT_SYSTEME + (f"\nContext: {CONTEXTE}" if CONTEXTE else "")
+        messages.append({"role": "system", "content": [{"type": "text", "text": systeme}]})
+    contenu = [{"type": "image", "image": image}]
+    if cfg["prompt"]:
+        contenu.append({"type": "text", "text": cfg["prompt"]})
+    messages.append({"role": "user", "content": contenu})
+    entrees = processeur.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+        **cfg.get("options_template", {}),
+    )
+    # Seuls les tenseurs flottants (pixels) prennent le dtype du modele, les autres changent juste de device.
+    return entrees.to(device, dtype=dtype)
+
+
+@torch.inference_mode()
+def lire_image(modele, processeur, cfg, image, device):
+    """Retourne la reponse brute du modele pour une image (decodage glouton)."""
+    entrees = preparer_entrees(processeur, cfg, image, device, modele.dtype)
+    sortie = modele.generate(**entrees, max_new_tokens=MAX_NOUVEAUX_TOKENS, do_sample=False)
+    nouveaux = sortie[0, entrees["input_ids"].shape[1]:]
+    return processeur.tokenizer.decode(nouveaux, skip_special_tokens=True).strip()
+
+
+def evaluer(nom, modele, processeur, exemples, device, ecrivain):
+    """Fait lire chaque image au modele, ecrit les predictions et retourne les metriques."""
+    cfg = MODELES[nom]
+    lignes = []
+    for i, (chemin, attendus) in enumerate(exemples, 1):
+        image = preparer_image(chemin)
+        debut = time.perf_counter()
+        brut = lire_image(modele, processeur, cfg, image, device)
+        temps = time.perf_counter() - debut
+        lus = lire_reponse(brut)
+        exact = set(attendus) == set(lus)
+        lignes.append({"attendus": attendus, "lus": lus, "temps": temps})
+        ecrivain.writerow([nom, chemin.name, " ".join(attendus), brut.replace("\n", " | "),
+                           " ".join(lus), int(exact), f"{temps:.3f}"])
+        print(f"  [{i}/{len(exemples)}] {'OK ' if exact else 'ERR'} {chemin.name} : "
+              f"attendu {attendus}, lu {lus} ({temps:.1f} s)")
+    return calculer_metriques(lignes)
+
+
+
+def ecrire_resultats(resultats, dossier_sortie, nom_fichier, description):
+    """Ecrit le CSV des metriques et affiche le tableau comparatif."""
+    colonnes = list(next(iter(resultats.values())))
+    with open(dossier_sortie / nom_fichier, "w", newline="", encoding="utf-8") as f:
+        ecrivain = csv.writer(f, delimiter=";")
+        ecrivain.writerow(["modele"] + colonnes)
+        for nom, m in resultats.items():
+            ecrivain.writerow([nom] + [round(m[c], 4) if isinstance(m[c], float) else m[c] for c in colonnes])
+
+    print(f"\nResultats sur {description} :")
+    print(f"{'modele':<16}{'reussite':>10}{'precision':>11}{'rappel':>9}{'f1':>8}{'cer':>8}{'t_med(s)':>10}")
+    for nom, m in resultats.items():
+        print(f"{nom:<16}{m['taux_reussite']:>10.1%}{m['precision']:>11.1%}{m['rappel']:>9.1%}"
+              f"{m['f1']:>8.3f}{m['cer']:>8.1%}{m['temps_median_s']:>10.2f}")
+    print(f"\nFichiers ecrits dans {dossier_sortie}/")
+
+
+def verifier_modeles(texte):
+    """Transforme --modeles en liste de noms et arrete le programme si un nom est inconnu."""
+    noms = [n.strip() for n in texte.split(",") if n.strip()]
+    inconnus = [n for n in noms if n not in MODELES]
+    if inconnus:
+        sys.exit(f"Modele(s) inconnu(s) : {inconnus}. Choix possibles : {list(MODELES)}")
+    return noms
+
+
+def liberer(device):
+    """Libere la memoire entre deux modeles."""
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
+# =============================================================================
+# Programme principal
+# =============================================================================
+
+def main():
+    parseur = argparse.ArgumentParser(description="Lecture d'identifiants sur images par VLM, en zero-shot.")
+    parseur.add_argument("--donnees", type=Path, required=True, help="dossier contenant les images")
+    parseur.add_argument("--modeles", default=MODELES_DEFAUT,
+                         help=f"noms separes par des virgules parmi : {', '.join(MODELES)}")
+    parseur.add_argument("--device", default="auto", help="auto, cpu, cuda ou cuda:N")
+    parseur.add_argument("--regex-id", default=REGEX_ID, help="regex d'extraction de l'identifiant du nom de fichier")
+    parseur.add_argument("--limite", type=int, default=0, help="evaluer N images tirees au hasard (0 = toutes)")
+    parseur.add_argument("--sortie", type=Path, default=Path("resultats_zeroshot"))
+    parseur.add_argument("--verifier", action="store_true",
+                         help="affiche les identifiants extraits des noms de fichiers puis s'arrete")
+    args = parseur.parse_args()
+
+    random.seed(0)
+    exemples = lister_images(args.donnees, re.compile(args.regex_id))
+    if args.verifier:
+        print("\nPremiers fichiers et identifiants extraits :")
+        for chemin, ids in exemples[:10]:
+            print(f"  {chemin.name}  ->  {ids}")
+        return
+    if args.limite and args.limite < len(exemples):
+        exemples = random.sample(exemples, args.limite)
+    if not exemples:
+        sys.exit("Aucune image a evaluer.")
+
+    noms = verifier_modeles(args.modeles)
+    device = choisir_device(args.device)
+    print(f"Device : {device}")
+    args.sortie.mkdir(parents=True, exist_ok=True)
+
+    resultats = {}
+    with open(args.sortie / "predictions.csv", "w", newline="", encoding="utf-8") as f:
+        ecrivain = csv.writer(f, delimiter=";")
+        ecrivain.writerow(["modele", "fichier", "ids_attendus", "reponse_brute", "ids_lus", "exact", "temps_s"])
+        for nom in noms:
+            print(f"\n=== {nom} ===")
+            modele, processeur = charger_modele(nom, device)
+            resultats[nom] = evaluer(nom, modele, processeur, exemples, device, ecrivain)
+            del modele, processeur
+            liberer(device)
+
+    ecrire_resultats(resultats, args.sortie, "metriques.csv", f"{len(exemples)} image(s) de {args.donnees}")
+
+
+if __name__ == "__main__":
+    main()
