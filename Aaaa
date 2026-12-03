@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 from concurrent.futures import ThreadPoolExecutor
+from tqdm import tqdm
 
 from ocr_training.config import load_config
 from ocr_training.data import ManifestOCRDataset
@@ -27,6 +28,7 @@ with open(output, "w", newline="", encoding="utf-8-sig") as f:
     writer = csv.writer(f, delimiter=";")
     writer.writerow(["image", "attendu", "lu", "juste", "confiance_min", "confiances"])
     pool = ThreadPoolExecutor(8)
+    progress = tqdm(total=len(dataset), desc="Lecture", unit="img")
     for start in range(0, len(dataset), 128):
         indices = list(range(start, min(start + 128, len(dataset))))
         batch = dict(zip(indices, pool.map(dataset.__getitem__, indices)))
@@ -38,5 +40,6 @@ with open(output, "w", newline="", encoding="utf-8-sig") as f:
             low = f"{min(probs, default=0):.1f}".replace(".", ",")
             writer.writerow([path, expected, read, int(read == expected), low,
                              " ".join(f"{p:.1f}".replace(".", ",") for p in probs)])
-        print(f"{indices[-1] + 1}/{len(dataset)}", end="\r")
-print(f"\nFichier ecrit : {output}")
+        progress.update(len(indices))
+    progress.close()
+print(f"Fichier ecrit : {output}")
