@@ -1,95 +1,34 @@
-python -c "S='train'; import csv; rows=list(csv.DictReader(open(f'lectures_{S}.csv',encoding='utf-8-sig'),delimiter=';')); sures=[r for r in rows if r['juste']=='0' and float(r['confiance_min'].replace(',','.'))>=95]; hard=[r['image'] for r in rows if r['juste']=='1' and float(r['confiance_min'].replace(',','.'))<95]; open(f'labels_a_verifier_{S}.txt','w',encoding='utf-8').write(''.join(f\"{r['image']};{r['attendu']};{r['lu']}\n\" for r in sures)); open(f'difficiles_{S}.txt','w',encoding='utf-8').write('\n'.join(hard)+'\n'); print(S,':',len(rows),'images,',len(sures),'labels a verifier,',sum(r['juste']=='0' for r in rows)-len(sures),'erreurs peu sures,',len(hard),'justes mais douteuses')"
-python -c "S='train'; import csv; rows=list(csv.DictReader(open(f'lecture_{S}.csv',encoding='utf-8-sig'),delimiter=';')); sures=[r for r in rows if r['juste']=='0' and float(r['confiance_min'].replace(',','.'))>=95]; hard=[r['image'] for r in rows if r['juste']=='1' and float(r['confiance_min'].replace(',','.'))<95]; open(f'labels_a_verifier_{S}.txt','w',encoding='utf-8').write(''.join(';'.join([r['image'],r['attendu'],r['lu']])+'\n' for r in sures)); open(f'difficiles_{S}.txt','w',encoding='utf-8').write('\n'.join(hard)+'\n'); print(S,':',len(rows),'images,',len(sures),'labels a verifier,',sum(r['juste']=='0' for r in rows)-len(sures),'erreurs peu sures,',len(hard),'justes mais douteuses')"
-import csv
-import sys
-from pathlib import Path
-
-import torch
-from concurrent.futures import ThreadPoolExecutor
-from tqdm import tqdm
-
-from ocr_training.config import load_config
-from ocr_training.data import ManifestOCRDataset
-from ocr_training.labels import get_label_from_image_path
-from ocr_training.runner import _compute_sample_confidences, _load_model, build_processor
-
-config, task_name, checkpoint, split, output = sys.argv[1:6]
-task = load_config(config).tasks[task_name]
-manifests = {"train": task.real_train_manifests, "validation": task.validation_manifests,
-             "test": task.test_manifests}[split]
-processor = build_processor(task)
-model = _load_model(task, Path(checkpoint), processor)
-model.generation_config.num_beams = 2
-if torch.cuda.is_available():
-    model = model.half().cuda()
-dataset = ManifestOCRDataset(manifests, [], processor, task.max_target_length, shuffle=False)
-
-with open(output, "w", newline="", encoding="utf-8-sig") as f:
-    writer = csv.writer(f, delimiter=";")
-    writer.writerow(["image", "attendu", "lu", "juste", "confiance_min", "confiances"])
-    pool = ThreadPoolExecutor(8)
-    progress = tqdm(total=len(dataset), desc="Lecture", unit="img")
-    for start in range(0, len(dataset), 128):
-        indices = list(range(start, min(start + 128, len(dataset))))
-        batch = dict(zip(indices, pool.map(dataset.__getitem__, indices)))
-        for i, (_, chars) in zip(indices, _compute_sample_confidences(model, batch, indices, processor)):
-            path = str(dataset.samples[i].image_path)
-            expected = get_label_from_image_path(path)
-            read = "".join(c for c, _ in chars)
-            probs = [p for _, p in chars]
-            low = f"{min(probs, default=0):.1f}".replace(".", ",")
-            writer.writerow([path, expected, read, int(read == expected), low,
-                             " ".join(f"{p:.1f}".replace(".", ",") for p in probs)])
-        progress.update(len(indices))
-    progress.close()
-print(f"Fichier ecrit : {output}")
-
-
-
-
-
-
-import shutil
 import sys
 from pathlib import Path
 
 from ocr_training.config import load_config
 from ocr_training.labels import get_label_from_image_path
-from ocr_training.manifests import iter_manifest
+from ocr_training.manifests import resolve_image_path
 
-config, task_name, split, output = sys.argv[1:5]
+config, task_name = sys.argv[1:3]
 task = load_config(config).tasks[task_name]
-manifests = {"train": task.real_train_manifests, "validation": task.validation_manifests,
-             "test": task.test_manifests}[split]
 
+# Images "a verifier" (toutes les lignes des fichiers labels_a_verifier_*.txt du dossier courant).
+to_check = set()
+for list_file in Path(".").glob("labels_a_verifier_*.txt"):
+    for line in list_file.read_text(encoding="utf-8-sig").splitlines():
+        if line.strip():
+            to_check.add(str(Path(line.split(";")[0].strip())))
 
-def read_lines(name):
-    path = Path(name)
-    if not path.exists():
-        return []
-    return [line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+train = set(task.real_train_manifests + task.synthetic_train_manifests)
+manifests = task.real_train_manifests + task.synthetic_train_manifests + task.validation_manifests + task.test_manifests
 
-
-removed = {str(Path(line.split(";")[0])) for line in read_lines("a_retirer.txt")}
-corrections = {str(Path(line.split(";")[0])): line.split(";")[-1].strip() for line in read_lines("corrections.txt")}
-
-kept, dropped, fixed = [], 0, 0
-for manifest in manifests:
-    for entry in iter_manifest(manifest, "real"):
-        path = str(entry.image_path)
-        if path in removed:
-            dropped += 1
-            continue
-        if path in corrections:
-            source = Path(path)
-            target = source.with_name(source.stem.split("_id_")[0] + "_id_" + corrections[path] + source.suffix)
-            shutil.copy2(source, target)
-            path, fixed = str(target), fixed + 1
-        label = get_label_from_image_path(path)
-        if len(label) != 6 or set(label) == {"0"}:
-            dropped += 1
-            continue
-        kept.append(path)
-
-Path(output).write_text("\n".join(kept) + "\n", encoding="utf-8")
-print(f"{len(kept)} images gardees, {fixed} corrigees (copie renommee), {dropped} retirees -> {output}")
+for manifest in dict.fromkeys(manifests):
+    kept, removed = [], 0
+    for line in manifest.read_text(encoding="utf-8-sig").splitlines():
+        value = line.strip()
+        if value:
+            path = resolve_image_path(value, manifest)
+            label = get_label_from_image_path(str(path))
+            # Les "a verifier" ne sont retires que du train.
+            if len(label) != 6 or set(label) == {"0"} or (manifest in train and str(path) in to_check):
+                removed += 1
+                continue
+        kept.append(line)
+    manifest.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    print(f"{manifest} : {removed} lignes retirees, {len(kept)} gardees")
