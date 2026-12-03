@@ -43,3 +43,53 @@ with open(output, "w", newline="", encoding="utf-8-sig") as f:
         progress.update(len(indices))
     progress.close()
 print(f"Fichier ecrit : {output}")
+
+
+
+
+
+
+import shutil
+import sys
+from pathlib import Path
+
+from ocr_training.config import load_config
+from ocr_training.labels import get_label_from_image_path
+from ocr_training.manifests import iter_manifest
+
+config, task_name, split, output = sys.argv[1:5]
+task = load_config(config).tasks[task_name]
+manifests = {"train": task.real_train_manifests, "validation": task.validation_manifests,
+             "test": task.test_manifests}[split]
+
+
+def read_lines(name):
+    path = Path(name)
+    if not path.exists():
+        return []
+    return [line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+
+
+removed = {str(Path(line.split(";")[0])) for line in read_lines("a_retirer.txt")}
+corrections = {str(Path(line.split(";")[0])): line.split(";")[-1].strip() for line in read_lines("corrections.txt")}
+
+kept, dropped, fixed = [], 0, 0
+for manifest in manifests:
+    for entry in iter_manifest(manifest, "real"):
+        path = str(entry.image_path)
+        if path in removed:
+            dropped += 1
+            continue
+        if path in corrections:
+            source = Path(path)
+            target = source.with_name(source.stem.split("_id_")[0] + "_id_" + corrections[path] + source.suffix)
+            shutil.copy2(source, target)
+            path, fixed = str(target), fixed + 1
+        label = get_label_from_image_path(path)
+        if len(label) != 6 or set(label) == {"0"}:
+            dropped += 1
+            continue
+        kept.append(path)
+
+Path(output).write_text("\n".join(kept) + "\n", encoding="utf-8")
+print(f"{len(kept)} images gardees, {fixed} corrigees (copie renommee), {dropped} retirees -> {output}")
