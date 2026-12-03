@@ -1,0 +1,36 @@
+import csv
+import sys
+from pathlib import Path
+
+import torch
+
+from ocr_training.config import load_config
+from ocr_training.data import ManifestOCRDataset
+from ocr_training.labels import get_label_from_image_path
+from ocr_training.runner import _compute_sample_confidences, _load_model, build_processor
+
+config, task_name, checkpoint, split, output = sys.argv[1:6]
+task = load_config(config).tasks[task_name]
+manifests = {"train": task.real_train_manifests, "validation": task.validation_manifests,
+             "test": task.test_manifests}[split]
+processor = build_processor(task)
+model = _load_model(task, Path(checkpoint), processor)
+if torch.cuda.is_available():
+    model = model.half().cuda()
+dataset = ManifestOCRDataset(manifests, [], processor, task.max_target_length, shuffle=False)
+
+with open(output, "w", newline="", encoding="utf-8-sig") as f:
+    writer = csv.writer(f, delimiter=";")
+    writer.writerow(["image", "attendu", "lu", "juste", "confiance_min", "confiances"])
+    for start in range(0, len(dataset), 64):
+        indices = list(range(start, min(start + 64, len(dataset))))
+        for i, (_, chars) in zip(indices, _compute_sample_confidences(model, dataset, indices, processor)):
+            path = str(dataset.samples[i].image_path)
+            expected = get_label_from_image_path(path)
+            read = "".join(c for c, _ in chars)
+            probs = [p for _, p in chars]
+            low = f"{min(probs, default=0):.1f}".replace(".", ",")
+            writer.writerow([path, expected, read, int(read == expected), low,
+                             " ".join(f"{p:.1f}".replace(".", ",") for p in probs)])
+        print(f"{indices[-1] + 1}/{len(dataset)}", end="\r")
+print(f"\nFichier ecrit : {output}")
