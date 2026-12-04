@@ -1,1 +1,2 @@
 python -c "from ocr_training.runner import _resize_encoder_input; print('runner OK')"
+python -c "import json, shutil; src=r'CHEMIN_DU_PROCESSEUR'; dst=src+'_rect'; shutil.copytree(src, dst, dirs_exist_ok=True); p=dst+'/preprocessor_config.json'; c=json.load(open(p)); c['size']={'height':192,'width':832}; json.dump(c, open(p,'w'), indent=2); print('cree :', dst)"
