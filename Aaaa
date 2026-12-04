@@ -1,2 +1,5 @@
 python -c "from ocr_training.runner import _resize_encoder_input; print('runner OK')"
 python -c "import json, shutil; src=r'CHEMIN_DU_PROCESSEUR'; dst=src+'_rect'; shutil.copytree(src, dst, dirs_exist_ok=True); p=dst+'/preprocessor_config.json'; c=json.load(open(p)); c['size']={'height':192,'width':832}; json.dump(c, open(p,'w'), indent=2); print('cree :', dst)"
+
+
+python -c "from pathlib import Path; from ocr_training.config import load_config; from ocr_training.runner import build_processor, _load_model; t=load_config(r'JSON').tasks['sticker_slab_rect']; p=build_processor(t); m=_load_model(t, Path(t.checkpoint), p); print('processeur', p.image_processor.size, '| modele', m.config.encoder.image_size, '| positions', tuple(m.encoder.embeddings.position_embeddings.shape))"
