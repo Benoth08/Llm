@@ -1,3 +1,1 @@
-size = model.config.encoder.image_size
-size = list(size) if isinstance(size, (list, tuple)) else [size, size]
-good = diff < 1e-5 and size == [height, width]
+python -c "from pathlib import Path; from ocr_training.config import load_config; t=load_config(r'E:\anaconda\UE000170\Stickers_OCR\ocr_training\training.local_brame_test.json').tasks['sticker_slab']; print('checkpoint :', t.checkpoint, '| existe :', Path(t.checkpoint, 'config.json').exists()); print('processeur :', t.processor_path); print('sortie :', t.output_dir)"
