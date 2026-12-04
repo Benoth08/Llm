@@ -3,3 +3,34 @@ python recompose_digits.py --input-manifest CHEMIN/train_8_3_difficiles.txt --ou
 
 
 python -c "import statistics as s; from PIL import Image; from ocr_training.config import load_config; from ocr_training.manifests import iter_manifest; t=load_config(r'JSON').tasks['sticker_slab']; R=[(lambda w,h: w/h)(*Image.open(e.image_path).size) for m in t.real_train_manifests for i,e in zip(range(2000), iter_manifest(m,'real'))]; print('rapport largeur/hauteur median :', round(s.median(R),2))"
+
+
+
+
+    size = processor.image_processor.size
+    _resize_encoder_input(model, size["height"], size["width"])
+    _configure_generation(model, processor, max_length=task.max_target_length)
+    return model
+
+
+def _resize_encoder_input(model, height: int, width: int) -> None:
+    """Adapte l'encodeur a une image height x width (multiples de 16) en etirant la grille des positions apprises."""
+    import torch
+
+    config = model.encoder.config
+    size = config.image_size if isinstance(config.image_size, (list, tuple)) else (config.image_size, config.image_size)
+    if tuple(size) == (height, width):
+        return
+    patch = config.patch_size
+    embeddings = model.encoder.embeddings
+    old = embeddings.position_embeddings.data
+    old_h, old_w = size[0] // patch, size[1] // patch
+    special = old.shape[1] - old_h * old_w
+    grid = old[:, special:].reshape(1, old_h, old_w, -1).permute(0, 3, 1, 2)
+    grid = torch.nn.functional.interpolate(grid, size=(height // patch, width // patch), mode="bicubic", align_corners=False)
+    grid = grid.permute(0, 2, 3, 1).reshape(1, -1, old.shape[-1])
+    embeddings.position_embeddings = torch.nn.Parameter(torch.cat([old[:, :special], grid], dim=1))
+    embeddings.patch_embeddings.image_size = (height, width)
+    embeddings.patch_embeddings.num_patches = (height // patch) * (width // patch)
+    config.image_size = [height, width]
+    model.config.encoder.image_size = [height, width]
